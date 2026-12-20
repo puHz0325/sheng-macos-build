@@ -2,6 +2,9 @@
 # Experimental: 12 GiB sheng, separate 80 GiB unixnu partition. No flashing.
 name: sheng macOS 27.3 (12 GB, 80 GiB)
 on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/sheng-macos.yml']
   workflow_dispatch:
     inputs:
       recipient:
@@ -12,7 +15,11 @@ permissions:
   contents: read
 jobs:
   images:
-    if: github.event.repository.private == false
+    # Only this update from the previous build may start automatically.
+    if: >-
+      github.event.repository.private == false &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.repository == 'puHz0325/sheng-macos-build' && github.event.before == '2281dd3b34be0e5a0aebbd70ad23bc9064f4706e'))
     runs-on: macos-26
     timeout-minutes: 360
     env:
@@ -20,7 +27,7 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: "1"
       GITHUB_TOKEN: ${{ github.token }}
       UNIXNU_DATA_GIB: "56"
-      RECIPIENT: ${{ inputs.recipient }}
+      RECIPIENT: ${{ inputs.recipient || 'age1g6nul3wskha797d69uh5yd23qcahmew26qs9rd75m56ylhf2zgvqkr0u9g' }}
     steps:
       - name: Validate recipient and runner
         run: |
@@ -99,6 +106,38 @@ jobs:
           change(builder, "'flash_command': f'fastboot flash userdata {image}'", "'target_partition': 'unixnu', 'flash_command': None")
           change(builder, 'log(f\'flash it yourself with: {data["flash_command"]}\')', 'log("Offline image only. Check actual unixnu geometry before deployment.")')
           PY
+
+      - name: Reserve prelink text space for macOS 27.3
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          # Follow sheng's boot_log_dc_fmt_* placement. Leave IOLog literals in __TEXT.
+          path = Path("device/package/BootLog.c")
+          src = path.read_text()
+          formats = {}
+          def relocate(match):
+              literal = match[2]
+              name = f"sheng_log_const_{len(formats)}"
+              formats[name] = literal
+              return match[1] + name
+
+          calls = re.sub(r'(\bsnprintf\(row, sizeof row, )("[^"\\\n]{52,}")(?=,)', relocate, src)
+          size = sum(len(s.encode()) - 1 for s in formats.values())
+          if (len(formats), size) != (34, 2302):
+              raise SystemExit(f"Unexpected BootLog source: {len(formats)} formats, {size} bytes")
+          restored = re.sub(r'\bsheng_log_const_\d+\b', lambda m: formats[m[0]], calls)
+          if restored != src:
+              raise SystemExit("Unexpected change to log arguments")
+          decls = ''.join(f'static const char {k}[] __attribute__((section("__DATA_CONST,__const"))) = {s};\n' for k, s in formats.items())
+          anchor = 'static const char boot_log_touch_cost_format[]'
+          if calls.count(anchor) != 1:
+              raise SystemExit("BootLog declaration anchor changed")
+          path.write_text(calls.replace(anchor, decls + anchor))
+          print(f"Moved {len(formats)} snprintf formats ({size} bytes) to __DATA_CONST")
+          PY
+          python3 device/scripts/check-log-formats.py
 
       - name: Install build tools
         run: |
